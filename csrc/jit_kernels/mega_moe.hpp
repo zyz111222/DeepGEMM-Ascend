@@ -34,6 +34,13 @@ static uint32_t resolve_mega_moe_num_ai_cores(int device_num_ai_cores, bool is_l
                        "num_ai_cores must be a positive even integer not exceeding active AI cores");
         return static_cast<uint32_t>(requested);
     }
+    const int env_num_ai_cores = deep_jit::get_env<int>("DG_MEGA_MOE_NUM_AI_CORES");
+    if (env_num_ai_cores > 0) {
+        DJ_HOST_ASSERT(env_num_ai_cores <= device_num_ai_cores and
+                       env_num_ai_cores % static_cast<int>(kNumLocalityDomains) == 0,
+                       "DG_MEGA_MOE_NUM_AI_CORES must be a positive even integer not exceeding active AI cores");
+        return static_cast<uint32_t>(env_num_ai_cores);
+    }
     // On 28-AIC Ascend 950DT parts, 20 AI cores avoids low-latency dispatch/combine contention
     if (device_num_ai_cores == 28 and is_low_latency)
         return 20u;
