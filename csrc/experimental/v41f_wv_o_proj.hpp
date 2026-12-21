@@ -17,7 +17,7 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
     constexpr uint32_t kMidDim = kNumGroups * kWvOutputDim, kHidden = 5120;
     constexpr uint32_t kInputSFK = kWvInputDim / MX_SF_DIVISOR, kMidSFK = kMidDim / MX_SF_DIVISOR;
     const auto cores = runtime->get_num_sms();
-    DJ_HOST_ASSERT(cores == 28 || cores == 32);
+    DJ_HOST_ASSERT(cores == 28 || cores >= 32);
     DJ_HOST_ASSERT(x.first.size(0) > 0);
     const int64_t m = x.first.size(0);
     for (const auto& t: {x.first, x.second, wv_weight.first, wv_weight.second, o_weight.first, o_weight.second, y})
@@ -43,7 +43,7 @@ static void v41f_wv_o_proj(const std::pair<torch::Tensor, torch::Tensor>& x,
 
     // Instantiate, compile and launch the fused kernel
     const uint32_t block_m = std::min<int64_t>(aligned(m, FRAC_MN), 256);
-    const auto code = cores == 32 ? std::format(R"(
+    const auto code = cores >= 32 ? std::format(R"(
 #include <deep_gemm/experimental/v41f_wv_o_proj.hpp>
 
 using namespace deep_gemm::experimental;
@@ -65,7 +65,7 @@ static void __instantiate() {{
     const auto kernel = jit->compile("v41f_wv_o_proj", code);
     const auto mid = torch::empty({m, kNumGroups, kWvOutputDim}, x.first.options());
     const auto mid_sf = torch::empty({aligned(m, FRAC_MN), kMidSFK}, x.second.options());
-    launch_replicated(kernel, {.num_blocks = static_cast<uint32_t>(cores)}, WvOProjArgs{
+    launch_replicated(kernel, {.num_blocks = static_cast<uint32_t>(cores >= 32 ? kNumAICores : 28)}, WvOProjArgs{
         .x = x.first.data_ptr(), .x_sf = x.second.data_ptr(),
         .wv = wv_weight.first.data_ptr(), .wv_sf = wv_weight.second.data_ptr(),
         .o = o_weight.first.data_ptr(), .mid = mid.data_ptr(), .mid_sf = mid_sf.data_ptr(),
