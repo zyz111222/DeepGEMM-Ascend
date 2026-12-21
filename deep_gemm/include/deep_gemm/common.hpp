@@ -67,8 +67,8 @@ __simt_callee__ __aicore__ constexpr auto align(T1 a, T2 b) -> decltype(a + b) {
 template <typename T1, typename T2>
 __aicore__ constexpr auto aligned(T1 a, T2 b) -> decltype(a + b) { return (a + b - 1) / b * b; }
 
-// Ascend 950DT core topology
-inline constexpr uint32_t kNumAICores = 32;
+// Fixed 28 AIC / 56 AIV topology for Ascend 950DT 650E POD build.
+inline constexpr uint32_t kNumAICores = 28;
 inline constexpr uint32_t kNumAIVs = 2 * kNumAICores;
 inline constexpr uint32_t kNumLocalityDomains = 2;
 inline constexpr uint32_t kNumAICoresPerDomain = kNumAICores / kNumLocalityDomains;

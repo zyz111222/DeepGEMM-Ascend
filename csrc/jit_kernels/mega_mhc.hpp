@@ -29,23 +29,6 @@ static uint32_t get_norm_block_h(int64_t shape_m, int64_t shape_h, int epilogue_
     return shape_h <= 8192 ? shape_h / 4 : (shape_h % 2048 == 0 ? 2048 : 1024);
 }
 
-// Use M16 only when it balances AIC work and Norm/Quant fits one wave
-static uint32_t get_main_block_m(int64_t shape_m, int64_t shape_h, int epilogue_block_m, uint32_t norm_block_h) {
-    using namespace layout::mega_mhc;
-
-    const auto num_epilogue_tasks = ((shape_m + epilogue_block_m - 1) / epilogue_block_m) * (shape_h / norm_block_h);
-    // Keep M32 when Norm/Quant needs more than one AIV wave
-    if (num_epilogue_tasks > kNumAIVCores)
-        return BLOCK_M;
-
-    // Count valid rows on the busiest AIC, including the partial final block
-    const auto max_rows_per_aic = [&](int64_t block_m) {
-        const auto rows_per_chunk = kNumAICoresPerSplit * block_m;
-        return shape_m / rows_per_chunk * block_m + std::min(shape_m % rows_per_chunk, block_m);
-    };
-    return max_rows_per_aic(BLOCK_M) - max_rows_per_aic(BLOCK_M / 2) >= BLOCK_M / 2 ? BLOCK_M / 2 : BLOCK_M;
-}
-
 // Compile and launch on the current stream
 static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residual,
                             const torch::Tensor& post_mix, const torch::Tensor& comb_res_mix,
@@ -74,7 +57,8 @@ static void launch_mega_mhc(const torch::Tensor& x, const torch::Tensor& residua
     // Assign Mix from the last AIV if its M blocks and the Norm/Quant H tiles fit on separate cores
     const auto tasks_per_m_block = 1 + shape_h / norm_block_h;
     const bool mix_on_tail_aivs = shape_m <= epilogue_block_m * (kNumAIVCores / tasks_per_m_block);
-    const uint32_t block_m = get_main_block_m(shape_m, shape_h, epilogue_block_m, norm_block_h);
+    // 7 * 16 would cross the workspace split boundary in a strided HC store.
+    constexpr uint32_t block_m = BLOCK_M;
     // Keep one coefficient block per resident M block on the busiest AIC
     const uint32_t num_l1_coeff_stages = ceil_div(std::min<int64_t>(shape_m, kNumTokensPerChunk), kNumAICoresPerSplit * block_m);
     DJ_HOST_ASSERT(not mix_on_tail_aivs or shape_m <= kNumTokensPerChunk);
