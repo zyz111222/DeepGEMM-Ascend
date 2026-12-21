@@ -50,10 +50,12 @@ def stage_native_sources(source_root, build_root, package_name):
     # Profilers report the device kernel symbol, so rename its JIT namespace too.
     jit_header = staged / 'jit/jit.hpp'
     source = jit_header.read_text(encoding='utf-8')
-    anchor = '        auto jit_runtime = std::make_shared<AscendJIT>(config);'
+    anchor = '        auto jit_runtime = std::make_shared<AscendJIT>(config, target);'
+    if anchor not in source:
+        raise ValueError(f'Missing AscendJIT anchor in {jit_header}')
     source = source.replace(anchor, anchor + '\n'
                             '        jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(\n'
-                            f'            "-Ddeep_gemm={package_name}");')
+                            f'            "-Ddeep_gemm={package_name}");', 1)
     jit_header.write_text(source, encoding='utf-8')
     return staged
 

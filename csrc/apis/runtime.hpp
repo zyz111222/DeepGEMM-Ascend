@@ -1,5 +1,8 @@
 #pragma once
 
+#include <string>
+#include <vector>
+
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -10,6 +13,35 @@ namespace deep_gemm::config {
 namespace py = pybind11;
 
 static void register_apis(py::module_& m) {
+    // CPU-only offline AOT planning for Ascend 950DT (650E). Normal init() queries the real device.
+    m.def("_aot_begin_650e", [](const std::string& version, const std::string& root) -> void {
+        deep_jit::ascend::DeviceProperties prop{};
+        prop.soc_name = "Ascend950DT_9572";
+        prop.npu_arch = 3510;
+        prop.num_aicore_cores = prop.num_cube_cores = 28;
+        prop.num_vec_cores = 56;
+        init_jit(version, root, deep_jit::ascend::Device(prop));
+        runtime->set_dry_run(true);
+        jit->plan.emplace();
+    });
+
+    m.def("_aot_keys", []() -> std::vector<std::string> {
+        DJ_HOST_ASSERT(jit->plan.has_value());
+        std::vector<std::string> keys;
+        keys.reserve(jit->plan->size());
+        for (const auto& [key, job] : *jit->plan)
+            keys.emplace_back(key);
+        return keys;
+    });
+
+    m.def("_aot_compile", [](const std::string& key) -> std::string {
+        DJ_HOST_ASSERT(jit->plan.has_value());
+        const auto& job = jit->plan->at(key);
+        const auto path = jit->compile(job.name, job.source, jit->cache_key(job.source, job.options), job.options);
+        DJ_HOST_ASSERT(path.filename() == key);
+        return path.string();
+    });
+
     m.def("get_num_sms", []() -> int {
         return runtime->get_num_sms();
     });

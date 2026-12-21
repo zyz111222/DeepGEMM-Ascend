@@ -3,7 +3,7 @@
 	url =  https://github.com/deepseek-ai/clangd-ascend.git
 [submodule "third-party/deep-jit"]
 	path = third-party/deep-jit
-	url = https://github.com/deepseek-ai/DeepJIT.git
+	url = https://github.com/zyz111222/DeepJIT.git
 [submodule "third-party/magic_enum"]
 	path = third-party/magic_enum
 	url = https://github.com/Neargye/magic_enum.git

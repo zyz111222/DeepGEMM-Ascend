@@ -296,6 +296,37 @@ static void fp8_fp4_mega_moe(
 }
 
 static void register_apis(py::module_& m) {
+    // Offline AOT planning for 650E (supports target/draft shared SymmBuffer views).
+    m.def("_aot_moe", [](uint32_t ranks, uint32_t experts, uint32_t capacity, uint32_t topk,
+                         uint32_t hidden, uint32_t intermediate, uint32_t shared,
+                         bool low_latency, bool native_a4, bool interleave_nz,
+                         uint32_t base_experts, uint32_t base_topk, uint32_t base_shared) -> void {
+        DJ_HOST_ASSERT(runtime->get_dry_run() and jit->plan.has_value());
+        const auto config = get_workspace(ranks, experts, capacity, topk, hidden, intermediate, shared, native_a4).config;
+        const auto base = get_workspace(ranks, base_experts, capacity, base_topk, hidden, intermediate, base_shared, native_a4);
+        const layout::Workspace workspace{config, base.num_max_progress_blocks, base.combine_geometry};
+        const auto y = torch::empty({0, static_cast<int64_t>(hidden)},
+                                    torch::TensorOptions().device(torch::kMeta).dtype(torch::kBFloat16));
+        const uint32_t num_tokens = interleave_nz ? 0 : 33;
+        void* const dummy_urma_channels = low_latency ? reinterpret_cast<void*>(1) : nullptr;
+        int32_t* const dummy_urma_rows = low_latency ? reinterpret_cast<int32_t*>(1) : nullptr;
+        launch_mega_moe({
+            .workspace = workspace,
+            .sym_buffer = {0, 0, nullptr},
+            .y = y,
+            .cumulative_local_expert_recv_stats = nullptr,
+            .weights = {},
+            .num_tokens = num_tokens,
+            .activation_clamp = 0.0f,
+            .rms_weight = nullptr,
+            .rms_eps = 0.0f,
+            .low_latency = low_latency,
+            .timer = nullptr,
+            .urma_channels = dummy_urma_channels,
+            .urma_rows = dummy_urma_rows,
+            .before_launch = nullptr,
+        });
+    });
     m.attr("_mega_moe_block_n") = layout::BLOCK_N;
     py::class_<SymmBuffer>(m, "SymmBuffer")
         .def(py::init<uint32_t, uint32_t, const std::string&, int64_t>(),

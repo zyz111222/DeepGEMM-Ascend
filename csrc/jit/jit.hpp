@@ -79,13 +79,14 @@ public:
 
 inline auto runtime = deep_jit::LazyInit<Runtime>([] { return std::make_shared<Runtime>(); });
 
-inline void init_jit(const std::string& version, const std::string& library_root_path) {
+inline void init_jit(const std::string& version, const std::string& library_root_path,
+                     deep_jit::ascend::Device target = {}) {
     const auto library_root = std::filesystem::absolute(library_root_path).lexically_normal();
     const auto include_dir = library_root / "include";
     const deep_jit::Config config(library_root, "DG", version, {include_dir}, {"deep_gemm/"});
 
-    jit = deep_jit::LazyInit<AscendJIT>([config] {
-        auto jit_runtime = std::make_shared<AscendJIT>(config);
+    jit = deep_jit::LazyInit<AscendJIT>([config, target] {
+        auto jit_runtime = std::make_shared<AscendJIT>(config, target);
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back(
             "--cce-disable-vf-stack-reserved-ubuf");
         jit_runtime->default_compiler_options.extra_bisheng_flags.emplace_back("-std=c++20");
