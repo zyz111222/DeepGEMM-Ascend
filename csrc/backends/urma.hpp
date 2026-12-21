@@ -5,9 +5,11 @@
 #include <chrono>
 #include <cstring>
 #include <map>
+#include <optional>
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <hccl/hccl_rank_graph.h>
@@ -28,8 +30,8 @@ namespace deep_gemm {
 
 // UBC_CTP queues over a separate registration of the MegaMoE allocation
 struct UrmaChannels {
-    std::array<EndpointHandle, urma::kCombineNumLanes> endpoints{};
-    std::array<HcommMemHandle, urma::kCombineNumLanes> memories{};
+    std::vector<EndpointHandle> endpoints;
+    std::vector<HcommMemHandle> memories;
     std::vector<ChannelHandle> channels;
     std::vector<std::string> names;
     const std::vector<uint32_t> rank_hosts;
@@ -62,9 +64,34 @@ struct UrmaChannels {
         uint32_t* layers = nullptr;
         uint32_t num_layers = 0;
         DG_HCOMM_CHECK(HcclRankGraphGetLayers(comm, &layers, &num_layers));
-        DJ_HOST_ASSERT(num_layers >= 2);
-        const auto layer = layers[1];
+        DJ_HOST_ASSERT(num_layers > 0, "No HCCL network layers available");
         const uint32_t num_lanes = urma::combine_num_lanes(num_ranks);
+        // Copy HCCL-owned layer array before further queries; prefer layer 1 on multi-layer topologies.
+        std::vector<uint32_t> candidates(layers, layers + num_layers);
+        if (candidates.size() > 1)
+            std::swap(candidates[0], candidates[1]);
+        std::optional<uint32_t> selected_layer;
+        for (const auto candidate : candidates) {
+            bool connected = true;
+            for (uint32_t peer_idx = 0; peer_idx < num_ranks and connected; ++peer_idx) {
+                if (peer_idx == rank_idx or
+                    (not rank_hosts.empty() and rank_hosts[peer_idx] == rank_hosts[rank_idx]))
+                    continue;
+                CommLink* links = nullptr;
+                uint32_t count = 0;
+                DG_HCOMM_CHECK(HcclRankGraphGetLinks(comm, candidate, rank_idx, peer_idx, &links, &count));
+                bool found = false;
+                for (uint32_t i = 0; i < count; ++i)
+                    found |= links[i].linkAttr.linkProtocol == COMM_PROTOCOL_UBC_CTP;
+                connected &= found;
+            }
+            if (connected) {
+                selected_layer = candidate;
+                break;
+            }
+        }
+        DJ_HOST_ASSERT(selected_layer.has_value(), "No network layer provides UBC_CTP to every Combine peer");
+        const auto layer = *selected_layer;
         std::array<std::vector<CommLink>, urma::kCombineNumLanes> peers;
         std::vector<uint32_t> peer_ranks;
         for (uint32_t peer_idx = 0; peer_idx < num_ranks; ++ peer_idx) {
@@ -93,47 +120,86 @@ struct UrmaChannels {
             peer_ranks.push_back(peer_idx);
         }
         DJ_HOST_ASSERT(not peer_ranks.empty(), "Rank {} has no Combine CTP peers", rank_idx);
+        auto same_endpoint = [](const EndpointDesc& a, const EndpointDesc& b) {
+            return a.protocol == b.protocol and
+                   a.commAddr.type == b.commAddr.type and
+                   std::memcmp(a.commAddr.raws, b.commAddr.raws, sizeof(a.commAddr.raws)) == 0 and
+                   a.loc.locType == b.loc.locType and
+                   std::memcmp(a.loc.raws, b.loc.raws, sizeof(a.loc.raws)) == 0;
+        };
         struct Bootstrap {
             EndpointDesc descriptor{};
             uint32_t port = 0;
         };
-        std::vector<Bootstrap> local(num_lanes), remote;
-        for (uint32_t lane = 0; lane < num_lanes; ++lane) {
-            const auto& descriptor = peers[lane].front().srcEndpointDesc;
-            for (const auto& peer: peers[lane]) {
-                DJ_HOST_ASSERT(peer.srcEndpointDesc.protocol == descriptor.protocol and
-                               peer.srcEndpointDesc.commAddr.type == descriptor.commAddr.type and
-                               std::memcmp(peer.srcEndpointDesc.commAddr.raws, descriptor.commAddr.raws, sizeof(descriptor.commAddr.raws)) == 0 and
-                               peer.srcEndpointDesc.loc.locType == descriptor.loc.locType and
-                               std::memcmp(peer.srcEndpointDesc.loc.raws, descriptor.loc.raws, sizeof(descriptor.loc.raws)) == 0);
-            }
-            local[lane].descriptor = descriptor;
-            DG_HCOMM_CHECK(HcommEndpointCreate(&descriptor, &endpoints[lane]));
-            CommMem region{};
-            region.type = COMM_MEM_TYPE_DEVICE;
-            region.addr = buffer;
-            region.size = num_bytes;
-            DG_HCOMM_CHECK(HcommMemReg(endpoints[lane], buffer_name.c_str(), &region, &memories[lane]));
-            DG_HCOMM_CHECK(HcommEndpointGetListenPort(endpoints[lane], &local[lane].port));
-            DJ_HOST_ASSERT(local[lane].port > 0 and local[lane].port <= UINT16_MAX);
-        }
-
-        std::vector<uint16_t> ports(num_ranks);
+        std::vector<Bootstrap> local, remote;
+        std::vector<uint32_t> peer_ep_idx(peer_ranks.size(), 0);
+        std::vector<uint16_t> peer_ports_matrix;
         if (num_lanes == 1) {
-            // Preserve the original single-endpoint bootstrap for EP8/EP16.
+            // Deduplicate per-peer local source endpoints (single endpoint on shared-port topologies,
+            // multiple endpoints on L0 full-mesh topologies where each peer uses a distinct port).
+            std::vector<uint16_t> local_peer_ports(num_ranks, 0);
+            for (uint32_t peer_slot = 0; peer_slot < peer_ranks.size(); ++peer_slot) {
+                const auto& desc = peers[0][peer_slot].srcEndpointDesc;
+                uint32_t found_idx = UINT32_MAX;
+                for (uint32_t i = 0; i < local.size(); ++i) {
+                    if (same_endpoint(local[i].descriptor, desc)) {
+                        found_idx = i;
+                        break;
+                    }
+                }
+                if (found_idx == UINT32_MAX) {
+                    found_idx = static_cast<uint32_t>(endpoints.size());
+                    EndpointHandle ep = nullptr;
+                    HcommMemHandle mem = nullptr;
+                    uint32_t port = 0;
+                    DG_HCOMM_CHECK(HcommEndpointCreate(&desc, &ep));
+                    CommMem region{};
+                    region.type = COMM_MEM_TYPE_DEVICE;
+                    region.addr = buffer;
+                    region.size = num_bytes;
+                    DG_HCOMM_CHECK(HcommMemReg(ep, buffer_name.c_str(), &region, &mem));
+                    DG_HCOMM_CHECK(HcommEndpointGetListenPort(ep, &port));
+                    DJ_HOST_ASSERT(port > 0 and port <= UINT16_MAX);
+                    endpoints.push_back(ep);
+                    memories.push_back(mem);
+                    local.push_back({desc, port});
+                }
+                peer_ep_idx[peer_slot] = found_idx;
+                local_peer_ports[peer_ranks[peer_slot]] = static_cast<uint16_t>(local[found_idx].port);
+            }
+            // AllGather [num_ranks, num_ranks] port matrix so each rank knows every peer's listen port.
+            const size_t row_bytes = num_ranks * sizeof(uint16_t);
+            const size_t total_bytes = num_ranks * row_bytes;
             void* device_ports = nullptr;
-            const size_t num_port_bytes = num_ranks * sizeof(uint16_t);
-            DJ_ACL_CHECK(aclrtMalloc(&device_ports, num_port_bytes + sizeof(uint16_t), ACL_MEM_MALLOC_NORMAL_ONLY));
-            auto local_port = static_cast<uint8_t*>(device_ports) + num_port_bytes;
-            const auto port_value = static_cast<uint16_t>(local[0].port);
-            DJ_ACL_CHECK(aclrtMemcpy(local_port, sizeof(port_value), &port_value, sizeof(port_value), ACL_MEMCPY_HOST_TO_DEVICE));
+            DJ_ACL_CHECK(aclrtMalloc(&device_ports, total_bytes + row_bytes, ACL_MEM_MALLOC_NORMAL_ONLY));
+            auto send_ptr = static_cast<uint8_t*>(device_ports) + total_bytes;
+            DJ_ACL_CHECK(aclrtMemcpy(send_ptr, row_bytes, local_peer_ports.data(), row_bytes, ACL_MEMCPY_HOST_TO_DEVICE));
             const auto stream = c10_npu::getCurrentNPUStream();
-            DG_HCOMM_CHECK(HcclAllGather(local_port, device_ports, 1, HCCL_DATA_TYPE_UINT16, comm, stream));
+            DG_HCOMM_CHECK(HcclAllGather(send_ptr, device_ports, num_ranks, HCCL_DATA_TYPE_UINT16, comm, stream));
             DJ_ACL_CHECK(aclrtSynchronizeStream(stream));
-            DJ_ACL_CHECK(aclrtMemcpy(ports.data(), num_port_bytes, device_ports, num_port_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
+            peer_ports_matrix.resize(num_ranks * num_ranks);
+            DJ_ACL_CHECK(aclrtMemcpy(peer_ports_matrix.data(), total_bytes, device_ports, total_bytes, ACL_MEMCPY_DEVICE_TO_HOST));
             DJ_ACL_CHECK(aclrtFree(device_ports));
         } else {
             // Exchange each rank's locally selected endpoint; do not infer remote width.
+            local.resize(num_lanes);
+            endpoints.resize(num_lanes, nullptr);
+            memories.resize(num_lanes, nullptr);
+            for (uint32_t lane = 0; lane < num_lanes; ++lane) {
+                const auto& descriptor = peers[lane].front().srcEndpointDesc;
+                for (const auto& peer : peers[lane]) {
+                    DJ_HOST_ASSERT(same_endpoint(peer.srcEndpointDesc, descriptor));
+                }
+                local[lane].descriptor = descriptor;
+                DG_HCOMM_CHECK(HcommEndpointCreate(&descriptor, &endpoints[lane]));
+                CommMem region{};
+                region.type = COMM_MEM_TYPE_DEVICE;
+                region.addr = buffer;
+                region.size = num_bytes;
+                DG_HCOMM_CHECK(HcommMemReg(endpoints[lane], buffer_name.c_str(), &region, &memories[lane]));
+                DG_HCOMM_CHECK(HcommEndpointGetListenPort(endpoints[lane], &local[lane].port));
+                DJ_HOST_ASSERT(local[lane].port > 0 and local[lane].port <= UINT16_MAX);
+            }
             const size_t local_bytes = local.size() * sizeof(Bootstrap);
             const size_t remote_bytes = num_ranks * local_bytes;
             void* device_bootstrap = nullptr;
@@ -159,6 +225,7 @@ struct UrmaChannels {
         for (uint32_t lane = 0; lane < num_lanes; ++lane) {
             std::vector<HcommChannelDesc> descs(num_channels);
             DG_HCOMM_CHECK(HcommChannelDescInit(descs.data(), num_channels));
+            std::vector<uint32_t> desc_ep(num_channels, lane);
             uint32_t channel_idx = 0;
             for (uint32_t group_idx = 0; group_idx < num_groups; ++ group_idx) {
                 for (uint32_t peer_slot = 0; peer_slot < num_peers; ++ peer_slot) {
@@ -176,6 +243,8 @@ struct UrmaChannels {
                                 continue;
                         }
                     }
+                    const uint32_t ep_idx = num_lanes == 1 ? peer_ep_idx[peer_slot] : lane;
+                    desc_ep[channel_idx] = ep_idx;
                     auto& name = names[lane * num_channels + channel_idx];
                     name = buffer_name + "/" + std::to_string(std::min(rank_idx, peer_idx)) + "-" +
                            std::to_string(std::max(rank_idx, peer_idx)) + "/" + std::to_string(group_idx);
@@ -186,18 +255,40 @@ struct UrmaChannels {
                     desc.remoteEndpoint = num_lanes == 1 ? peers[0][peer_slot].dstEndpointDesc :
                         remote[peer_idx * num_lanes + lane].descriptor;
                     desc.notifyNum = 3;
-                    desc.memHandles = &memories[lane];
+                    desc.memHandles = &memories[ep_idx];
                     desc.memHandleNum = 1;
                     desc.role = rank_idx < peer_idx ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
-                    desc.port = num_lanes == 1 ? ports[std::min(rank_idx, peer_idx)] :
+                    desc.port = num_lanes == 1 ?
+                        (rank_idx < peer_idx ? peer_ports_matrix[rank_idx * num_ranks + peer_idx]
+                                             : peer_ports_matrix[peer_idx * num_ranks + rank_idx]) :
                         (rank_idx < peer_idx ? local[lane].port : remote[peer_idx * num_lanes + lane].port);
                     desc.channelName = name.c_str();
                     ++ channel_idx;
                 }
             }
             DJ_HOST_ASSERT(channel_idx == num_channels);
-            DG_HCOMM_CHECK(HcommChannelCreate(endpoints[lane], COMM_ENGINE_AIV, descs.data(), num_channels,
-                                             channels.data() + lane * num_channels));
+            if (num_lanes > 1 or endpoints.size() == 1) {
+                DG_HCOMM_CHECK(HcommChannelCreate(endpoints[lane], COMM_ENGINE_AIV, descs.data(), num_channels,
+                                                 channels.data() + lane * num_channels));
+            } else {
+                for (uint32_t ep_idx = 0; ep_idx < endpoints.size(); ++ep_idx) {
+                    std::vector<HcommChannelDesc> ep_descs;
+                    std::vector<uint32_t> ep_slots;
+                    for (uint32_t ci = 0; ci < num_channels; ++ci) {
+                        if (desc_ep[ci] == ep_idx) {
+                            ep_descs.push_back(descs[ci]);
+                            ep_slots.push_back(ci);
+                        }
+                    }
+                    if (ep_descs.empty())
+                        continue;
+                    std::vector<ChannelHandle> ep_ch(ep_descs.size(), ChannelHandle{});
+                    DG_HCOMM_CHECK(HcommChannelCreate(endpoints[ep_idx], COMM_ENGINE_AIV, ep_descs.data(),
+                                                     static_cast<uint32_t>(ep_descs.size()), ep_ch.data()));
+                    for (size_t k = 0; k < ep_slots.size(); ++k)
+                        channels[lane * num_channels + ep_slots[k]] = ep_ch[k];
+                }
+            }
         }
         const uint32_t total_channels = num_lanes * num_channels;
         std::vector<int32_t> statuses(total_channels, 1);
@@ -242,9 +333,11 @@ struct UrmaChannels {
     ~UrmaChannels() {
         if (device_channels != nullptr) aclrtFree(device_channels);
         if (not channels.empty()) HcommChannelDestroy(channels.data(), channels.size());
-        for (uint32_t lane = 0; lane < urma::kCombineNumLanes; ++lane) {
-            if (memories[lane] != nullptr) HcommMemUnreg(endpoints[lane], memories[lane]);
-            if (endpoints[lane] != nullptr) HcommEndpointDestroy(endpoints[lane]);
+        for (size_t i = 0; i < endpoints.size(); ++i) {
+            if (i < memories.size() and memories[i] != nullptr)
+                HcommMemUnreg(endpoints[i], memories[i]);
+            if (endpoints[i] != nullptr)
+                HcommEndpointDestroy(endpoints[i]);
         }
     }
 };
